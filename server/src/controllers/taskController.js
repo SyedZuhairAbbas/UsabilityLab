@@ -23,6 +23,22 @@ export const updateTaskSchema = z.object({
   subtasks: z.array(subtaskSchema).optional()
 });
 
+// GET /api/studies/:studyId/tasks
+export const getTasks = async (req, res, next) => {
+  try {
+    const study = await verifyStudyOwnership(req.params.studyId, req.user._id);
+    if (!study) {
+      res.status(404);
+      throw new Error('Study not found');
+    }
+
+    const tasks = await Task.find({ studyId: study._id }).sort({ order: 1 });
+    res.status(200).json({ success: true, tasks });
+  } catch (err) {
+    next(err);
+  }
+};
+
 export const reorderTasksSchema = z.object({
   orderedTaskIds: z.array(z.string().min(1)).min(1)
 });

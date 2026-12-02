@@ -7,6 +7,7 @@ import ThemeToggle from './components/ThemeToggle';
 import AuthPage from './pages/AuthPage';
 import StudiesPage from './pages/StudiesPage';
 import StudyDetailPage from './pages/StudyDetailPage';
+import SessionRunnerPage from './pages/SessionRunnerPage';
 
 function AnimatedRoutes() {
   const location = useLocation();
@@ -33,6 +34,7 @@ function AnimatedRoutes() {
           }
         />
         <Route path="*" element={<Navigate to="/studies" replace />} />
+        <Route path="/run/:shareToken" element={<SessionRunnerPage/>} />
       </Routes>
     </div>
   );
