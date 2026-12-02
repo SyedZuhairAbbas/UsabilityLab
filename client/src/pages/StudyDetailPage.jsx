@@ -19,7 +19,10 @@ import {
   Copy,
   Play,
   Users,
-  Clock
+  Clock,
+  Eye,
+  Download,
+  BarChart3
 } from 'lucide-react';
 import axios from 'axios';
 import Navbar from '../components/Navbar';
@@ -43,6 +46,26 @@ function formatDuration(totalSeconds = 0) {
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function escapeCsvCell(value) {
+  const str = String(value ?? '');
+  if (str.includes('"') || str.includes(',') || str.includes('\n')) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function triggerFileDownload(content, filename, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
 }
 
 export default function StudyDetailPage() {
@@ -84,8 +107,9 @@ export default function StudyDetailPage() {
   const [taskToDelete, setTaskToDelete] = useState(null);
   const [deletingTask, setDeletingTask] = useState(false);
 
-  // Session Delete State
+  // Session Delete & Inspector State
   const [deletingSessionId, setDeletingSessionId] = useState(null);
+  const [selectedSession, setSelectedSession] = useState(null);
 
   const loadStudyAndTasks = async () => {
     try {
@@ -100,11 +124,21 @@ export default function StudyDetailPage() {
 
       const fetchedStudy = studyRes.data.study;
       const fetchedTasks = tasksRes.data.tasks || [];
+      const fetchedSessions = Array.isArray(sessionsRes.data?.sessions)
+        ? sessionsRes.data.sessions
+        : Array.isArray(sessionsRes.data?.data)
+        ? sessionsRes.data.data
+        : [];
 
       setStudy(fetchedStudy);
       setTasks(fetchedTasks);
-      setShareToken(sessionsRes.data?.shareToken || fetchedStudy?.shareToken || '');
-      setSessions(sessionsRes.data?.sessions || []);
+      setShareToken(
+        sessionsRes.data?.shareToken ||
+          sessionsRes.data?.data?.shareToken ||
+          fetchedStudy?.shareToken ||
+          ''
+      );
+      setSessions(fetchedSessions);
 
       const initialExpanded = {};
       fetchedTasks.forEach((t) => {
@@ -170,6 +204,9 @@ export default function StudyDetailPage() {
         withCredentials: true
       });
       setSessions((prev) => prev.filter((s) => s._id !== sessionId));
+      if (selectedSession?._id === sessionId) {
+        setSelectedSession(null);
+      }
       toast.alert('Session deleted');
     } catch (err) {
       toast.error(err.response?.data?.message || 'Failed to delete session');
@@ -401,6 +438,185 @@ export default function StudyDetailPage() {
 
   if (!study) return null;
 
+  // Phase 4 Analytics Computations
+  const totalSessionsCount = sessions.length;
+  const completedSessionsCount = sessions.filter(
+    (s) => s.status === 'completed'
+  ).length;
+
+  const allTaskResults = sessions.flatMap((s) => s.taskResults || []);
+  const passedTaskResultsCount = allTaskResults.filter(
+    (r) => r.success === true || r.status === 'completed'
+  ).length;
+
+  const completionRatePct =
+    allTaskResults.length > 0
+      ? Math.round((passedTaskResultsCount / allTaskResults.length) * 100)
+      : 0;
+
+  const totalAllTasksDurationSec = allTaskResults.reduce(
+    (sum, r) => sum + (Number(r.durationSeconds) || 0),
+    0
+  );
+
+  const avgTaskDurationSec =
+    allTaskResults.length > 0
+      ? Math.round(totalAllTasksDurationSec / allTaskResults.length)
+      : 0;
+
+  const totalAllErrorsCount = allTaskResults.reduce(
+    (sum, r) => sum + (Number(r.errorCount) || 0),
+    0
+  );
+
+  const taskAnalytics = tasks.map((task, idx) => {
+    const matchingResults = allTaskResults.filter(
+      (r) => String(r.taskId) === String(task._id)
+    );
+    const attempts = matchingResults.length;
+    const successes = matchingResults.filter(
+      (r) => r.success === true || r.status === 'completed'
+    ).length;
+    const avgSec =
+      attempts > 0
+        ? Math.round(
+            matchingResults.reduce(
+              (sum, r) => sum + (Number(r.durationSeconds) || 0),
+              0
+            ) / attempts
+          )
+        : 0;
+    const errors = matchingResults.reduce(
+      (sum, r) => sum + (Number(r.errorCount) || 0),
+      0
+    );
+    const successRate =
+      attempts > 0 ? Math.round((successes / attempts) * 100) : 0;
+
+    return {
+      taskId: task._id,
+      taskNumber: idx + 1,
+      name: task.name,
+      attempts,
+      successes,
+      successRate,
+      avgSec,
+      errors
+    };
+  });
+
+  const slugBase = (study.title || 'study')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '');
+
+  const handleExportJson = () => {
+    if (sessions.length === 0) {
+      toast.error('No session data available to export.');
+      return;
+    }
+
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      study: {
+        id: study._id,
+        title: study.title,
+        status: study.status,
+        targetUrl: study.targetUrl
+      },
+      summary: {
+        totalSessions: totalSessionsCount,
+        completedSessions: completedSessionsCount,
+        taskPassRatePct: completionRatePct,
+        avgTaskDurationSec,
+        totalErrors: totalAllErrorsCount
+      },
+      taskAnalytics,
+      sessions
+    };
+
+    triggerFileDownload(
+      JSON.stringify(payload, null, 2),
+      `${slugBase || 'usability-study'}-sessions.json`,
+      'application/json'
+    );
+    toast.success('Session report exported as JSON');
+  };
+
+  const handleExportCsv = () => {
+    if (sessions.length === 0) {
+      toast.error('No session data available to export.');
+      return;
+    }
+
+    const headers = [
+      'Session ID',
+      'Participant',
+      'Session Status',
+      'Moderated',
+      'Task Order',
+      'Task Name',
+      'Passed',
+      'Duration (sec)',
+      'Errors',
+      'Notes'
+    ];
+
+    const rows = [];
+
+    sessions.forEach((sess) => {
+      const results = sess.taskResults || [];
+      if (results.length === 0) {
+        rows.push([
+          sess._id,
+          sess.participantIdentifier || '',
+          sess.status || 'in_progress',
+          sess.moderatorModeUsed ? 'Yes' : 'No',
+          '',
+          '',
+          '',
+          0,
+          0,
+          ''
+        ]);
+        return;
+      }
+
+      results.forEach((res, rIdx) => {
+        const taskIdx = tasks.findIndex(
+          (t) => String(t._id) === String(res.taskId)
+        );
+        const matchedTask = taskIdx >= 0 ? tasks[taskIdx] : null;
+        const isPass = res.success === true || res.status === 'completed';
+
+        rows.push([
+          sess._id,
+          sess.participantIdentifier || '',
+          sess.status || 'in_progress',
+          sess.moderatorModeUsed ? 'Yes' : 'No',
+          taskIdx >= 0 ? taskIdx + 1 : rIdx + 1,
+          matchedTask ? matchedTask.name : `Task ${rIdx + 1}`,
+          isPass ? 'Yes' : 'No',
+          Number(res.durationSeconds) || 0,
+          Number(res.errorCount) || 0,
+          res.notes || ''
+        ]);
+      });
+    });
+
+    const csvString = [
+      headers.map(escapeCsvCell).join(','),
+      ...rows.map((row) => row.map(escapeCsvCell).join(','))
+    ].join('\n');
+
+    triggerFileDownload(
+      csvString,
+      `${slugBase || 'usability-study'}-sessions.csv`,
+      'text/csv;charset=utf-8;'
+    );
+    toast.success('Session data exported as CSV');
+  };
+
   return (
     <div className="min-h-screen bg-[#F4FAFC] dark:bg-[#000000] transition-colors duration-300 pb-16">
       <Navbar />
@@ -501,7 +717,7 @@ export default function StudyDetailPage() {
           >
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-[#830000]/60 pb-3">
               <h2 className="text-lg font-bold text-[#1B365D] dark:text-white">
-                New Evaluation Task & Subtasks
+                New Evaluation Task &amp; Subtasks
               </h2>
               <button
                 type="button"
@@ -848,6 +1064,131 @@ export default function StudyDetailPage() {
           )}
         </div>
 
+        {/* Phase 4: Usability Analytics & Export Controls */}
+        <section className="mt-10 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-bold text-[#1B365D] dark:text-white flex items-center gap-2">
+                <BarChart3 className="w-5 h-5 text-[#005A9C] dark:text-[#FF0000]" />
+                <span>Usability Analytics &amp; Metrics</span>
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-neutral-400 mt-0.5">
+                {completedSessionsCount} completed of {totalSessionsCount} total{' '}
+                {totalSessionsCount === 1 ? 'session' : 'sessions'}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                disabled={sessions.length === 0}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#60C1E5]/70 dark:border-[#830000] bg-white dark:bg-[#080000] text-xs font-bold text-[#1B365D] dark:text-neutral-200 hover:bg-[#F4FAFC] dark:hover:bg-[#830000]/30 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 text-[#005A9C] dark:text-[#FF0000]" />
+                <span>Export CSV</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportJson}
+                disabled={sessions.length === 0}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#60C1E5]/70 dark:border-[#830000] bg-white dark:bg-[#080000] text-xs font-bold text-[#1B365D] dark:text-neutral-200 hover:bg-[#F4FAFC] dark:hover:bg-[#830000]/30 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 text-[#005A9C] dark:text-[#FF0000]" />
+                <span>Export JSON</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+            <div className="bg-white dark:bg-[#080000] rounded-2xl border border-[#A0E0EF]/70 dark:border-[#830000] p-4 shadow-xs">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-neutral-400">
+                Task Pass Rate
+              </p>
+              <p className="text-2xl font-extrabold text-emerald-600 dark:text-emerald-400 mt-1">
+                {allTaskResults.length > 0 ? `${completionRatePct}%` : '—'}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-neutral-400 mt-1">
+                {passedTaskResultsCount}/{allTaskResults.length} task attempts
+                passed
+              </p>
+            </div>
+
+            <div className="bg-white dark:bg-[#080000] rounded-2xl border border-[#A0E0EF]/70 dark:border-[#830000] p-4 shadow-xs">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-neutral-400">
+                Avg Task Time
+              </p>
+              <p className="text-2xl font-extrabold font-mono text-[#1B365D] dark:text-white mt-1">
+                {allTaskResults.length > 0
+                  ? formatDuration(avgTaskDurationSec)
+                  : '00:00'}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-neutral-400 mt-1">
+                Total logged: {formatDuration(totalAllTasksDurationSec)}
+              </p>
+            </div>
+
+            <div className="bg-white dark:bg-[#080000] rounded-2xl border border-[#A0E0EF]/70 dark:border-[#830000] p-4 shadow-xs">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-neutral-400">
+                Total Errors
+              </p>
+              <p className="text-2xl font-extrabold text-red-600 dark:text-[#FF4D4D] mt-1">
+                {totalAllErrorsCount}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-neutral-400 mt-1">
+                Across {allTaskResults.length} recorded task runs
+              </p>
+            </div>
+
+            <div className="bg-white dark:bg-[#080000] rounded-2xl border border-[#A0E0EF]/70 dark:border-[#830000] p-4 shadow-xs">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-neutral-400">
+                Participants
+              </p>
+              <p className="text-2xl font-extrabold text-[#005A9C] dark:text-[#FF6666] mt-1">
+                {totalSessionsCount}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-neutral-400 mt-1">
+                {completedSessionsCount} finished evaluations
+              </p>
+            </div>
+          </div>
+
+          {taskAnalytics.length > 0 && (
+            <div className="bg-white dark:bg-[#080000] rounded-2xl border border-[#A0E0EF]/70 dark:border-[#830000] p-4 sm:p-5 shadow-xs space-y-3">
+              <p className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-neutral-400">
+                Per-Task Performance Breakdown
+              </p>
+              <div className="divide-y divide-slate-100 dark:divide-[#830000]/50">
+                {taskAnalytics.map((item) => (
+                  <div
+                    key={item.taskId}
+                    className="py-3 first:pt-1 last:pb-1 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-[#1B365D] dark:text-white truncate">
+                        Task {item.taskNumber}: {item.name}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-neutral-400">
+                        {item.attempts === 0
+                          ? 'No attempts recorded yet'
+                          : `${item.successes}/${item.attempts} passed (${item.successRate}%)`}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-4 text-xs font-semibold shrink-0">
+                      <span className="font-mono text-slate-700 dark:text-neutral-200">
+                        Avg {formatDuration(item.avgSec)}
+                      </span>
+                      <span className="text-red-600 dark:text-[#FF4D4D]">
+                        {item.errors} {item.errors === 1 ? 'error' : 'errors'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+
         {/* Recorded Participant Sessions Panel */}
         <section className="mt-10 space-y-4">
           <div className="flex items-center justify-between">
@@ -896,7 +1237,8 @@ export default function StudyDetailPage() {
                         </span>
                         <span
                           className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border capitalize ${
-                            STATUS_BADGE[sess.status] || STATUS_BADGE.in_progress
+                            STATUS_BADGE[sess.status] ||
+                            STATUS_BADGE.in_progress
                           }`}
                         >
                           {(sess.status || 'in_progress').replace('_', ' ')}
@@ -928,20 +1270,31 @@ export default function StudyDetailPage() {
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={deletingSessionId === sess._id}
-                      onClick={() => handleDeleteSession(sess._id)}
-                      title="Delete session"
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-[#830000] text-xs font-semibold text-slate-600 dark:text-neutral-300 hover:bg-red-50 hover:text-red-600 hover:border-red-300 dark:hover:bg-[#2a0000] dark:hover:text-[#FF4D4D] transition-colors self-start sm:self-center cursor-pointer disabled:opacity-50"
-                    >
-                      {deletingSessionId === sess._id ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Trash2 className="w-3.5 h-3.5" />
-                      )}
-                      <span>Delete</span>
-                    </button>
+                    <div className="flex items-center gap-2 self-start sm:self-center">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedSession(sess)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#60C1E5]/70 dark:border-[#830000] bg-[#F4FAFC] dark:bg-[#0f0000] text-xs font-semibold text-[#1B365D] dark:text-neutral-200 hover:bg-[#A0E0EF]/30 dark:hover:bg-[#830000]/30 transition-colors cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5 text-[#005A9C] dark:text-[#FF0000]" />
+                        <span>Inspect</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={deletingSessionId === sess._id}
+                        onClick={() => handleDeleteSession(sess._id)}
+                        title="Delete session"
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-[#830000] text-xs font-semibold text-slate-600 dark:text-neutral-300 hover:bg-red-50 hover:text-red-600 hover:border-red-300 dark:hover:bg-[#2a0000] dark:hover:text-[#FF4D4D] transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {deletingSessionId === sess._id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>Delete</span>
+                      </button>
+                    </div>
                   </div>
                 );
               })}
@@ -949,6 +1302,112 @@ export default function StudyDetailPage() {
           )}
         </section>
       </main>
+
+      {/* Phase 4: Participant Session Inspector Modal */}
+      {selectedSession && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="animate-mac-modal bg-white dark:bg-[#080000] border border-[#A0E0EF] dark:border-[#BC0202] rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-4 my-8">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 dark:border-[#830000]/60 pb-3">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-lg font-bold text-[#1B365D] dark:text-white">
+                    Session Details: {selectedSession.participantIdentifier}
+                  </h3>
+                  <span
+                    className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border capitalize ${
+                      STATUS_BADGE[selectedSession.status] ||
+                      STATUS_BADGE.in_progress
+                    }`}
+                  >
+                    {(selectedSession.status || 'in_progress').replace(
+                      '_',
+                      ' '
+                    )}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-neutral-400 mt-1">
+                  Started:{' '}
+                  {selectedSession.createdAt
+                    ? new Date(selectedSession.createdAt).toLocaleString()
+                    : 'N/A'}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setSelectedSession(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 max-h-96 overflow-y-auto pr-1">
+              {(selectedSession.taskResults || []).length === 0 ? (
+                <p className="text-sm text-slate-500 dark:text-neutral-400 py-6 text-center">
+                  No task results recorded for this session yet.
+                </p>
+              ) : (
+                (selectedSession.taskResults || []).map((res, idx) => {
+                  const matchedTask = tasks.find(
+                    (t) => String(t._id) === String(res.taskId)
+                  );
+                  const isPass =
+                    res.success === true || res.status === 'completed';
+
+                  return (
+                    <div
+                      key={res._id || idx}
+                      className="p-4 rounded-xl bg-[#F4FAFC] dark:bg-[#050000] border border-[#A0E0EF]/60 dark:border-[#830000]/60 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-sm font-bold text-[#1B365D] dark:text-white">
+                          {matchedTask ? matchedTask.name : `Task ${idx + 1}`}
+                        </span>
+                        <span
+                          className={`text-xs font-bold px-2.5 py-0.5 rounded-full ${
+                            isPass
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
+                              : 'bg-red-100 text-red-700 dark:bg-[#830000]/50 dark:text-[#FF6666]'
+                          }`}
+                        >
+                          {isPass ? 'Passed' : 'Failed / Skipped'}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 dark:text-neutral-300">
+                        <span className="font-mono">
+                          Duration: {formatDuration(res.durationSeconds || 0)}
+                        </span>
+                        <span>Errors: {res.errorCount || 0}</span>
+                      </div>
+
+                      {res.notes && (
+                        <p className="text-xs text-slate-700 dark:text-neutral-300 bg-white dark:bg-[#0d0000] p-2.5 rounded-lg border border-slate-200/70 dark:border-[#830000]/40">
+                          <span className="font-semibold text-[#005A9C] dark:text-[#FF6666]">
+                            Notes:{' '}
+                          </span>
+                          {res.notes}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="flex justify-end pt-2">
+              <button
+                type="button"
+                onClick={() => setSelectedSession(null)}
+                className="px-4 py-2 rounded-xl bg-[#1B365D] dark:bg-[#BC0202] text-white text-xs font-semibold cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Edit Task Modal */}
       {editingTask && (
@@ -959,7 +1418,7 @@ export default function StudyDetailPage() {
           >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-bold text-[#1B365D] dark:text-white">
-                Edit Task & Subtasks
+                Edit Task &amp; Subtasks
               </h3>
               <button
                 type="button"
@@ -1083,7 +1542,9 @@ export default function StudyDetailPage() {
             </h3>
             <p className="text-sm text-slate-600 dark:text-neutral-300 mt-2">
               Remove{' '}
-              <span className="font-semibold">&ldquo;{taskToDelete.name}&rdquo;</span>{' '}
+              <span className="font-semibold">
+                &ldquo;{taskToDelete.name}&rdquo;
+              </span>{' '}
               and its subtasks from this study?
             </p>
             <div className="flex justify-end gap-3 mt-6">
